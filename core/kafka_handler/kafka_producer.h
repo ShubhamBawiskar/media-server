@@ -1,15 +1,18 @@
 #pragma once
 
-#include "kafka_consumer.h"
 #include <string>
-#include <vector>
+#include <memory>
 #include <nlohmann/json.hpp>
 #include <librdkafka/rdkafkacpp.h>
 
-class KafkaProducerHandler : public KafkaConsumerHandler {
+class KafkaProducer {
 public:
-    KafkaProducerHandler();
-    ~KafkaProducerHandler() override;
+    KafkaProducer();
+    ~KafkaProducer();
+
+    // Non-copyable, non-movable
+    KafkaProducer(const KafkaProducer&) = delete;
+    KafkaProducer& operator=(const KafkaProducer&) = delete;
 
     bool produce_data(
         const std::string& topic,
@@ -19,7 +22,13 @@ public:
         int partition = RdKafka::Topic::PARTITION_UA
     );
 
-protected:
-    RdKafka::Conf* producer_conf_;
-    RdKafka::Producer* producer_;
+    // Service delivery report callbacks without blocking.
+    // Call this periodically (e.g. once per frame or on a timer).
+    void poll(int timeout_ms = 0);
+
+    bool is_valid() const { return producer_ != nullptr; }
+
+private:
+    std::unique_ptr<RdKafka::Conf> conf_;
+    std::unique_ptr<RdKafka::Producer> producer_;
 };

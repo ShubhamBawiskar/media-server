@@ -5,25 +5,29 @@
 #include <mutex>
 #include <thread>
 #include <atomic>
+#include <memory>
 #include <librdkafka/rdkafkacpp.h>
 
-class KafkaConsumerHandler {
+class KafkaConsumer {
 public:
-    KafkaConsumerHandler();
-    virtual ~KafkaConsumerHandler();
+    KafkaConsumer();
+    ~KafkaConsumer();
 
-    bool consume_data();
-    bool kill_consumer();
+    // Non-copyable, non-movable (owns a thread)
+    KafkaConsumer(const KafkaConsumer&) = delete;
+    KafkaConsumer& operator=(const KafkaConsumer&) = delete;
+
+    bool start_consuming();
+    void stop();
     bool is_valid() const { return consumer_ != nullptr; }
 
-protected:
-    RdKafka::Conf* conf_;
-    RdKafka::KafkaConsumer* consumer_;
+private:
+    void consumer_thread();
+
+    std::unique_ptr<RdKafka::Conf> conf_;
+    std::unique_ptr<RdKafka::KafkaConsumer> consumer_;
     std::queue<std::string> message_queue_;
     std::mutex queue_mutex_;
     std::atomic<bool> kill_thread_;
     std::thread consumer_thread_handle_;
-
-private:
-    void consumer_thread();
 };

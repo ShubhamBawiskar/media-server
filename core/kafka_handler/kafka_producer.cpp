@@ -1,39 +1,61 @@
 #include "kafka_producer.h"
+#include "kafka_base.h"
 #include "config.h"
 #include "core/logger/logger.h"
 
-KafkaProducerHandler::KafkaProducerHandler()
-    : KafkaConsumerHandler(), producer_(nullptr)
+KafkaProducer::KafkaProducer()
 {
     std::string errstr;
-    producer_conf_ = RdKafka::Conf::create(RdKafka::Conf::CONF_GLOBAL);
+    auto* raw_conf = RdKafka::Conf::create(RdKafka::Conf::CONF_GLOBAL);
+    conf_.reset(raw_conf);
 
-    producer_conf_->set("bootstrap.servers",    config.KAFKA_SERVERS, errstr);
-    producer_conf_->set("security.protocol",    config.KAFKA_SECURITY_PROTOCOL, errstr);
-    producer_conf_->set("sasl.username",        config.KAFKA_SASL_USERNAME, errstr);
-    producer_conf_->set("sasl.password",        config.KAFKA_SASL_PASSWORD, errstr);
-    producer_conf_->set("sasl.mechanism",       config.KAFKA_SASL_MECHANISM, errstr);
-    producer_conf_->set("message.timeout.ms",   "10000", errstr);
-    producer_conf_->set("compression.type",     "snappy", errstr);
-    producer_conf_->set("message.max.bytes",    "10485760", errstr);
-    producer_conf_->set("batch.size",           "10485760", errstr);
-    producer_conf_->set("partitioner",          "murmur2", errstr);
+    if (!kafka::apply_config(conf_.get(), config, errstr)) {
+        console_logger->error("Failed to apply Kafka producer config");
+        conf_.reset();
+        return;
+    }
 
-    producer_ = RdKafka::Producer::create(producer_conf_, errstr);
-    if (!producer_) {
+    // Producer-specific settings
+    auto set = [&](const char* key, const std::string& val) -> bool {
+        if (conf_->set(key, val, errstr) != RdKafka::Conf::CONF_OK) {
+            console_logger->error("Failed to set {}: {}", key, errstr);
+            return false;
+        }
+        return true;
+    };
+
+    if (!set("message.timeout.ms", "10000")
+        || !set("compression.type", "snappy")
+        || !set("message.max.bytes", "10485760")
+        || !set("batch.size", "10485760")
+        || !set("partitioner", "murmur2")) {
+        conf_.reset();
+        return;
+    }
+
+    auto* raw_producer = RdKafka::Producer::create(conf_.get(), errstr);
+    if (!raw_producer) {
         console_logger->error("Failed to create Kafka producer: {}", errstr);
+        return;
     }
+    producer_.reset(raw_producer);
 }
 
-KafkaProducerHandler::~KafkaProducerHandler() {
+KafkaProducer::~KafkaProducer() {
     if (producer_) {
+        // Flush any remaining buffered messages on shutdown
         producer_->flush(5000);
-        delete producer_;
     }
-    delete producer_conf_;
+    // unique_ptr handles delete
 }
 
-bool KafkaProducerHandler::produce_data(
+void KafkaProducer::poll(int timeout_ms) {
+    if (producer_) {
+        producer_->poll(timeout_ms);
+    }
+}
+
+bool KafkaProducer::produce_data(
     const std::string& topic,
     const std::string& value,
     const std::string& key,
@@ -45,7 +67,7 @@ bool KafkaProducerHandler::produce_data(
         return false;
     }
 
-    // Build headers (mirrors Python: for k, v in headers.items(): append (k, str(v) if not dict else json.dumps(v)))
+    // Build headers
     RdKafka::Headers* rd_headers = RdKafka::Headers::create();
     for (auto& [k, v] : headers.items()) {
         std::string header_val;
@@ -72,10 +94,11 @@ bool KafkaProducerHandler::produce_data(
 
     if (err != RdKafka::ERR_NO_ERROR) {
         console_logger->error("Produce failed: {}", RdKafka::err2str(err));
-        delete rd_headers;
+        delete rd_headers;  // Only delete on failure — librdkafka owns them on success
         return false;
     }
 
-    producer_->flush(10000);
+    // Non-blocking poll to service delivery callbacks
+    producer_->poll(0);
     return true;
 }

@@ -1,6 +1,7 @@
 #pragma once
 
 #include <string>
+#include <stdexcept>
 #include <nlohmann/json.hpp>
 
 struct Config {
@@ -19,9 +20,12 @@ struct Config {
     std::string KAFKA_AUTO_OFFSET_RESET;
     std::string KAFKA_CONSUMER_GROUP;
     nlohmann::json PRODUCER_TOPIC_PARTITION_MAPPING;
+
+    // Validate that required fields are present (fail fast)
+    void validate() const;
 };
 
-Config load_config_from_json(const std::string& json_file_path);
+Config load_config(const std::string& json_file_path);
 void init_config(const std::string& json_file_path);
 
 extern Config config;

@@ -5,29 +5,52 @@
 #include <filesystem>
 #include <iostream>
 
-Config load_config_from_json(const std::string& json_file_path) {
-    // Read envs.json and set environment variables (mirrors Python logic)
-    std::string envs_path = std::filesystem::current_path().string() + "/envs.json";
-
-    if (std::filesystem::exists(envs_path)) {
-        std::ifstream f(envs_path);
-        nlohmann::json data = nlohmann::json::parse(f);
-
-        for (auto& [key, val] : data.items()) {
-            std::string str_val;
-            if (val.is_string()) {
-                str_val = val.get<std::string>();
-            } else {
-                str_val = val.dump();
+// Helper: try to parse a JSON value from a string, return the string as-is if it fails.
+static nlohmann::json try_parse_json(const std::string& val) {
+    try {
+        auto parsed = nlohmann::json::parse(val);
+        // If it parsed to a string, try again with single quotes replaced
+        if (parsed.is_string()) {
+            std::string s = parsed.get<std::string>();
+            for (auto& c : s) {
+                if (c == '\'') c = '"';
             }
-            setenv(key.c_str(), str_val.c_str(), 1);
+            try {
+                return nlohmann::json::parse(s);
+            } catch (...) {}
+        }
+        return parsed;
+    } catch (...) {
+        return val;
+    }
+}
+
+// Helper: strip "VISION_" prefix from a key
+static std::string strip_vision_prefix(const std::string& key) {
+    constexpr const char* PREFIX = "VISION_";
+    constexpr size_t PREFIX_LEN = 7;
+    auto pos = key.find(PREFIX);
+    if (pos != std::string::npos) {
+        return key.substr(pos + PREFIX_LEN);
+    }
+    return key;
+}
+
+Config load_config(const std::string& json_file_path) {
+    nlohmann::json envs = nlohmann::json::object();
+
+    // 1. Load from JSON file (if it exists)
+    if (std::filesystem::exists(json_file_path)) {
+        std::ifstream f(json_file_path);
+        nlohmann::json file_data = nlohmann::json::parse(f);
+
+        for (auto& [key, val] : file_data.items()) {
+            std::string stripped = strip_vision_prefix(key);
+            envs[stripped] = val;
         }
     }
 
-    // Collect all VISION_* env vars, strip the prefix
-    nlohmann::json envs = nlohmann::json::object();
-    std::vector<std::string> keys_to_unset;
-
+    // 2. Override with actual VISION_* environment variables (from container orchestration)
     extern char** environ;
     for (char** env = environ; *env != nullptr; ++env) {
         std::string entry(*env);
@@ -35,73 +58,59 @@ Config load_config_from_json(const std::string& json_file_path) {
         if (pos == std::string::npos) continue;
 
         std::string key = entry.substr(0, pos);
-        std::string val = entry.substr(pos + 1);
-
         if (key.find("VISION") == std::string::npos) continue;
 
-        // Try to parse as JSON (mirrors Python json.loads)
-        nlohmann::json parsed;
-        try {
-            parsed = nlohmann::json::parse(val);
-            // If it parsed to a string, try again with quotes replaced
-            if (parsed.is_string()) {
-                std::string s = parsed.get<std::string>();
-                // Replace single quotes with double quotes
-                for (auto& c : s) {
-                    if (c == '\'') c = '"';
-                }
-                try {
-                    parsed = nlohmann::json::parse(s);
-                } catch (...) {}
-            }
-        } catch (...) {
-            parsed = val;
-        }
-
-        // Strip "VISION_" prefix
-        std::string stripped_key = key;
-        auto vpos = key.find("VISION_");
-        if (vpos != std::string::npos) {
-            stripped_key = key.substr(vpos + 7);
-        }
-
-        envs[stripped_key] = parsed;
-        keys_to_unset.push_back(key);
-    }
-
-    // Unset the keys after iteration to avoid modifying environ while iterating
-    for (const auto& key : keys_to_unset) {
-        unsetenv(key.c_str());
+        std::string val = entry.substr(pos + 1);
+        std::string stripped = strip_vision_prefix(key);
+        envs[stripped] = try_parse_json(val);
     }
 
     // Default KAFKA_CONSUMER_GROUP to SERVICE_NAME
     if (!envs.contains("KAFKA_CONSUMER_GROUP") ||
         (envs["KAFKA_CONSUMER_GROUP"].is_string() && envs["KAFKA_CONSUMER_GROUP"].get<std::string>().empty())) {
-        envs["KAFKA_CONSUMER_GROUP"] = envs["SERVICE_NAME"];
+        envs["KAFKA_CONSUMER_GROUP"] = envs.value("SERVICE_NAME", "");
     }
 
     // Build Config struct
     Config cfg;
-    cfg.SOURCE_ID                     = envs.value("SOURCE_ID", "");
-    cfg.SOURCE_NAME                   = envs.value("SOURCE_NAME", "");
-    cfg.SOURCE_SETTINGS               = envs.value("SOURCE_SETTINGS", nlohmann::json::object());
-    cfg.SERVICE_NAME                  = envs.value("SERVICE_NAME", "");
-    cfg.SERVICE_CATEGORY              = envs.value("SERVICE_CATEGORY", "");
-    cfg.KAFKA_SERVERS                 = envs.value("KAFKA_SERVERS", "");
-    cfg.KAFKA_SECURITY_PROTOCOL       = envs.value("KAFKA_SECURITY_PROTOCOL", "");
-    cfg.KAFKA_SASL_USERNAME           = envs.value("KAFKA_SASL_USERNAME", "");
-    cfg.KAFKA_SASL_PASSWORD           = envs.value("KAFKA_SASL_PASSWORD", "");
-    cfg.KAFKA_SASL_MECHANISM          = envs.value("KAFKA_SASL_MECHANISM", "");
-    cfg.KAFKA_AUTO_OFFSET_RESET       = envs.value("KAFKA_AUTO_OFFSET_RESET", "");
-    cfg.KAFKA_CONSUMER_GROUP          = envs.value("KAFKA_CONSUMER_GROUP", "");
+    cfg.SOURCE_ID                        = envs.value("SOURCE_ID", "");
+    cfg.SOURCE_NAME                      = envs.value("SOURCE_NAME", "");
+    cfg.SOURCE_SETTINGS                  = envs.value("SOURCE_SETTINGS", nlohmann::json::object());
+    cfg.SERVICE_NAME                     = envs.value("SERVICE_NAME", "");
+    cfg.SERVICE_CATEGORY                 = envs.value("SERVICE_CATEGORY", "");
+    cfg.KAFKA_SERVERS                    = envs.value("KAFKA_SERVERS", "");
+    cfg.KAFKA_SECURITY_PROTOCOL          = envs.value("KAFKA_SECURITY_PROTOCOL", "");
+    cfg.KAFKA_SASL_USERNAME              = envs.value("KAFKA_SASL_USERNAME", "");
+    cfg.KAFKA_SASL_PASSWORD              = envs.value("KAFKA_SASL_PASSWORD", "");
+    cfg.KAFKA_SASL_MECHANISM             = envs.value("KAFKA_SASL_MECHANISM", "");
+    cfg.KAFKA_AUTO_OFFSET_RESET          = envs.value("KAFKA_AUTO_OFFSET_RESET", "");
+    cfg.KAFKA_CONSUMER_GROUP             = envs.value("KAFKA_CONSUMER_GROUP", "");
     cfg.PRODUCER_TOPIC_PARTITION_MAPPING = envs.value("PRODUCER_TOPIC_PARTITION_MAPPING", nlohmann::json::object());
 
     return cfg;
 }
 
-// Global config instance (initialized via init_config() in main)
+void Config::validate() const {
+    auto require = [](const std::string& field, const std::string& name) {
+        if (field.empty()) {
+            throw std::runtime_error("Required config field is missing: " + name);
+        }
+    };
+
+    require(SERVICE_NAME, "SERVICE_NAME");
+    require(KAFKA_SERVERS, "KAFKA_SERVERS");
+    require(SOURCE_ID, "SOURCE_ID");
+    require(SOURCE_NAME, "SOURCE_NAME");
+
+    if (PRODUCER_TOPIC_PARTITION_MAPPING.empty()) {
+        throw std::runtime_error("Required config field is missing: PRODUCER_TOPIC_PARTITION_MAPPING");
+    }
+}
+
+// Global config instance
 Config config;
 
 void init_config(const std::string& json_file_path) {
-    config = load_config_from_json(json_file_path);
+    config = load_config(json_file_path);
+    config.validate();
 }

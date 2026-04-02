@@ -1,0 +1,1 @@
+docker run -v $(pwd)/envs.json:/app/envs.json media_server_opus:0.0.2

@@ -16,19 +16,21 @@ static double now_seconds() {
     return duration<double>(steady_clock::now().time_since_epoch()).count();
 }
 
-// Helper: formatted UTC timestamp (like Python's datetime.datetime.utcnow().strftime("%d-%m-%Y %H:%M:%S.%f"))
+// Helper: formatted UTC timestamp
+// Uses a stack buffer instead of ostringstream for performance in hot path
 static std::string utc_timestamp() {
     using namespace std::chrono;
     auto now = system_clock::now();
-    auto ms = duration_cast<microseconds>(now.time_since_epoch()) % 1000000;
+    auto us = duration_cast<microseconds>(now.time_since_epoch()) % 1000000;
     std::time_t t = system_clock::to_time_t(now);
     std::tm tm{};
     gmtime_r(&t, &tm);
 
-    std::ostringstream oss;
-    oss << std::put_time(&tm, "%d-%m-%Y %H:%M:%S")
-        << "." << std::setfill('0') << std::setw(6) << ms.count();
-    return oss.str();
+    char buf[32];
+    int len = std::snprintf(buf, sizeof(buf), "%02d-%02d-%04d %02d:%02d:%02d.%06ld",
+        tm.tm_mday, tm.tm_mon + 1, tm.tm_year + 1900,
+        tm.tm_hour, tm.tm_min, tm.tm_sec, static_cast<long>(us.count()));
+    return std::string(buf, len);
 }
 
 // Helper: title-case a string (like Python's str.title())
@@ -49,11 +51,16 @@ static std::string title_case(const std::string& s) {
 ServerHandler::ServerHandler(nlohmann::json source_details)
     : source_details_(std::move(source_details))
     , loop_(nullptr)
+    , pipeline_(nullptr)
     , frame_counter_(0)
     , aggregate_count_(0)
+    , exit_code_(0)
 {
+    // Pre-cache strings that never change (avoids recomputation per frame)
+    service_title_ = title_case(config.SERVICE_NAME);
+    source_details_serialized_ = source_details_.dump();
+
     // Extract topic and partition from PRODUCER_TOPIC_PARTITION_MAPPING
-    // Python: self.topic, self.partition = next(iter(...)).items())[0], int(next(iter(next(iter(...).values())).keys())))
     auto& mapping = config.PRODUCER_TOPIC_PARTITION_MAPPING;
     auto it = mapping.begin();
     topic_ = it.key();
@@ -76,31 +83,62 @@ ServerHandler::ServerHandler(nlohmann::json source_details)
     }
 }
 
+ServerHandler::~ServerHandler() {
+    // Cleanup is handled in run_pipeline() after g_main_loop_run returns
+}
+
+void ServerHandler::send_deactivation_message() {
+    nlohmann::json deactivate_msg = {
+        {"source", config.SERVICE_NAME},
+        {"destination", "camera_management"},
+        {"data", {
+            {"task_name", "deactivate_source_on_healthcheck"},
+            {"func_kwargs", {
+                {"type", "deactivate_source"},
+                {"source_id", config.SOURCE_ID},
+                {"source_name", config.SOURCE_NAME}
+            }}
+        }}
+    };
+
+    kafkaHandler->produce_data(
+        "camera_management",
+        deactivate_msg.dump(),
+        config.SOURCE_NAME,
+        source_details_
+    );
+}
+
+void ServerHandler::request_shutdown(int exit_code) {
+    exit_code_ = exit_code;
+    if (loop_) {
+        g_main_loop_quit(loop_);
+    }
+}
+
 void ServerHandler::perform_source_healthcheck() {
     if (now_seconds() - last_frame_time_ > 60.0) {
         console_logger->error("RTMP healthcheck failed: no frames in 60 seconds");
-        if (loop_) {
-            g_main_loop_quit(loop_);
-        }
+        request_shutdown(1);
     }
 }
 
 gboolean ServerHandler::healthcheck_callback(gpointer user_data) {
     auto* self = static_cast<ServerHandler*>(user_data);
     self->perform_source_healthcheck();
-    return TRUE;  // Keep the timer running
+    return TRUE;
 }
 
-std::string ServerHandler::create_gstreamer_pipeline() {
+std::string ServerHandler::create_gstreamer_pipeline() const {
     std::string link = source_details_.value("sourceLink", "");
     std::string trimmed = link;
     trimmed.erase(0, trimmed.find_first_not_of(" \t\n\r"));
 
-    std::string codec = source_details_.value("codec", "h264"); // default h264 if missing
+    std::string codec = source_details_.value("codec", "h264");
     std::string fps = source_details_.value("fps", "5");
-    std::string width = source_details_.contains("sourceParameters") 
+    std::string width = source_details_.contains("sourceParameters")
                         ? source_details_["sourceParameters"].value("width", "1920") : "1920";
-    std::string height = source_details_.contains("sourceParameters") 
+    std::string height = source_details_.contains("sourceParameters")
                         ? source_details_["sourceParameters"].value("height", "1080") : "1080";
 
     if (trimmed.rfind("rtsp", 0) == 0) {
@@ -139,60 +177,23 @@ gboolean ServerHandler::on_message(GstBus* /*bus*/, GstMessage* message, gpointe
                 GST_OBJECT_NAME(message->src),
                 err ? err->message : "Unknown error");
 
-            // Send deactivation message to Kafka
-            nlohmann::json deactivate_msg = {
-                {"source", config.SERVICE_NAME},
-                {"destination", "camera_management"},
-                {"data", {
-                    {"task_name", "deactivate_source_on_healthcheck"},
-                    {"func_kwargs", {
-                        {"type", "deactivate_source"},
-                        {"source_id", config.SOURCE_ID},
-                        {"source_name", config.SOURCE_NAME}
-                    }}
-                }}
-            };
-
-            kafkaHandler->produce_data(
-                "camera_management",
-                deactivate_msg.dump(),
-                config.SOURCE_NAME,
-                self->source_details_
-            );
+            self->send_deactivation_message();
 
             if (err) g_error_free(err);
             if (debug) g_free(debug);
 
-            g_main_loop_quit(self->loop_);
-            _exit(1);
+            // Graceful shutdown — let destructors run
+            self->request_shutdown(1);
             break;
         }
         case GST_MESSAGE_EOS: {
-            console_logger->error("Error from {}: End-Of-Stream reached.",
+            console_logger->error("End-Of-Stream reached from {}",
                 GST_OBJECT_NAME(message->src));
 
-            nlohmann::json deactivate_msg = {
-                {"source", config.SERVICE_NAME},
-                {"destination", "camera_management"},
-                {"data", {
-                    {"task_name", "deactivate_source_on_healthcheck"},
-                    {"func_kwargs", {
-                        {"type", "deactivate_source"},
-                        {"source_id", config.SOURCE_ID},
-                        {"source_name", config.SOURCE_NAME}
-                    }}
-                }}
-            };
+            self->send_deactivation_message();
 
-            kafkaHandler->produce_data(
-                "camera_management",
-                deactivate_msg.dump(),
-                config.SOURCE_NAME,
-                self->source_details_
-            );
-
-            g_main_loop_quit(self->loop_);
-            _exit(1);
+            // Graceful shutdown
+            self->request_shutdown(1);
             break;
         }
         default:
@@ -210,7 +211,8 @@ GstFlowReturn ServerHandler::new_sample(GstElement* appsink, gpointer user_data)
 
     self->last_frame_time_ = now_seconds();
 
-    std::string process_starttime = utc_timestamp();
+    // Take a single timestamp for this frame (instead of calling utc_timestamp() 3 times)
+    std::string ts = utc_timestamp();
 
     GstBuffer* buf = gst_sample_get_buffer(sample);
     GstMapInfo mapinfo;
@@ -221,17 +223,17 @@ GstFlowReturn ServerHandler::new_sample(GstElement* appsink, gpointer user_data)
         if (current_time - self->interval_ <= 1.25 &&
             self->frame_counter_ <= self->fps_) {
 
+            // Pass JPEG data directly as string_view-like reference
+            // (RK_MSG_COPY means librdkafka copies it, so our reference is safe)
             std::string value(reinterpret_cast<const char*>(mapinfo.data), mapinfo.size);
 
-            std::string service_title = title_case(config.SERVICE_NAME);
-
             nlohmann::json internal_ts = {
-                {service_title + "In", process_starttime},
-                {service_title + "Out", utc_timestamp()}
+                {self->service_title_ + "In", ts},
+                {self->service_title_ + "Out", ts}
             };
 
             nlohmann::json timestamp = {
-                {"mediaServerOut", utc_timestamp()}
+                {"mediaServerOut", ts}
             };
 
             nlohmann::json headers = {
@@ -278,32 +280,41 @@ void ServerHandler::run_pipeline() {
     g_timeout_add_seconds(60, ServerHandler::healthcheck_callback, this);
 
     GError* error = nullptr;
-    GstElement* pipeline = gst_parse_launch(pipeline_cmd.c_str(), &error);
-    if (!pipeline || error) {
+    pipeline_ = gst_parse_launch(pipeline_cmd.c_str(), &error);
+    if (!pipeline_ || error) {
         console_logger->error("Failed to create pipeline: {}",
             error ? error->message : "unknown error");
         if (error) g_error_free(error);
         return;
     }
 
-    GstElement* appsink = gst_bin_get_by_name(GST_BIN(pipeline), "sink");
+    GstElement* appsink = gst_bin_get_by_name(GST_BIN(pipeline_), "sink");
     if (appsink) {
         g_signal_connect(appsink, "new-sample",
             G_CALLBACK(ServerHandler::new_sample), this);
         gst_object_unref(appsink);
     }
 
-    gst_element_set_state(pipeline, GST_STATE_PLAYING);
+    gst_element_set_state(pipeline_, GST_STATE_PLAYING);
 
     loop_ = g_main_loop_new(nullptr, FALSE);
-    GstBus* bus = gst_element_get_bus(pipeline);
+    GstBus* bus = gst_element_get_bus(pipeline_);
     gst_bus_add_watch(bus, ServerHandler::on_message, this);
     gst_object_unref(bus);
 
     g_main_loop_run(loop_);
 
-    gst_element_set_state(pipeline, GST_STATE_NULL);
-    gst_object_unref(pipeline);
+    // Graceful cleanup — destructors will run, Kafka will flush
+    console_logger->info("Pipeline shutting down...");
+    gst_element_set_state(pipeline_, GST_STATE_NULL);
+    gst_object_unref(pipeline_);
+    pipeline_ = nullptr;
     g_main_loop_unref(loop_);
     loop_ = nullptr;
+
+    if (exit_code_ != 0) {
+        // Let main() return and destructors run before exiting
+        // The caller (main) should check the exit code
+        console_logger->error("Exiting with code {}", exit_code_);
+    }
 }

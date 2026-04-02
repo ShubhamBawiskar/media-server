@@ -43,6 +43,7 @@ add_executable(media_server
     main.cpp
     config.cpp
     core/logger/logger.cpp
+    core/kafka_handler/kafka_base.cpp
     core/kafka_handler/kafka_consumer.cpp
     core/kafka_handler/kafka_producer.cpp
     core/kafka_handler/kafka_handler.cpp

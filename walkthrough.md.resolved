@@ -1,0 +1,79 @@
+# Media Server — Python → C++ Port
+
+## What Was Done
+
+Ported the entire Python media server to C++ with an identical architecture. The server reads RTSP/RTMP video streams via GStreamer, encodes frames as JPEG, and publishes them to Kafka with metadata headers.
+
+## Files Created
+
+| File | Purpose |
+|------|---------|
+| [CMakeLists.txt](file:///home/anvex/workspace/media_server/CMakeLists.txt) | Build system (CMake + FetchContent for json/spdlog) |
+| [src/config.h](file:///home/anvex/workspace/media_server/src/config.h) | Config struct declaration |
+| [src/config.cpp](file:///home/anvex/workspace/media_server/src/config.cpp) | Reads [envs.json](file:///home/anvex/workspace/media_server/envs.json), strips `VISION_` prefix |
+| [src/logger.h](file:///home/anvex/workspace/media_server/src/logger.h) | Logger interface |
+| [src/logger.cpp](file:///home/anvex/workspace/media_server/src/logger.cpp) | spdlog console logger setup |
+| [src/kafka_handler.h](file:///home/anvex/workspace/media_server/src/kafka_handler.h) | Consumer + Producer + Admin declarations |
+| [src/kafka_handler.cpp](file:///home/anvex/workspace/media_server/src/kafka_handler.cpp) | librdkafka C++/C implementation |
+| [src/media_source_handler.h](file:///home/anvex/workspace/media_server/src/media_source_handler.h) | Stream prober declaration |
+| [src/media_source_handler.cpp](file:///home/anvex/workspace/media_server/src/media_source_handler.cpp) | ffprobe execution, URL encoding |
+| [src/server_handler.h](file:///home/anvex/workspace/media_server/src/server_handler.h) | GStreamer pipeline handler declaration |
+| [src/server_handler.cpp](file:///home/anvex/workspace/media_server/src/server_handler.cpp) | Pipeline construction, frame extraction, Kafka publishing |
+| [src/main.cpp](file:///home/anvex/workspace/media_server/src/main.cpp) | Entry point (mirrors [main.py](file:///home/anvex/workspace/media_server/main.py)) |
+| [Dockerfile.cpp](file:///home/anvex/workspace/media_server/Dockerfile.cpp) | Multi-stage Docker build |
+
+## Architecture Mapping
+
+```mermaid
+graph LR
+    subgraph "Python (original)"
+        A[main.py] --> B[config.py]
+        A --> C[media_source_handler]
+        A --> D[server_handler]
+        D --> E[kafka_handler]
+        E --> F[kafka_producer]
+        F --> G[kafka_consumer]
+    end
+    
+    subgraph "C++ (port)"
+        H[main.cpp] --> I[config.h/cpp]
+        H --> J[media_source_handler.h/cpp]
+        H --> K[server_handler.h/cpp]
+        K --> L[kafka_handler.h/cpp]
+    end
+    
+    A -.-> H
+    B -.-> I
+    C -.-> J
+    D -.-> K
+    E -.-> L
+```
+
+## Libraries Used
+
+| Library | Role | Method |
+|---------|------|--------|
+| **nlohmann/json** | JSON parsing | CMake FetchContent |
+| **spdlog** | Logging | CMake FetchContent |
+| **librdkafka / librdkafka++** | Kafka client | System package |
+| **GStreamer 1.0** | Media pipeline | System package |
+
+## Build Verification
+
+Docker image `media_server_cpp` built successfully:
+
+- ✅ All 6 source files compiled without errors
+- ✅ Linked against GStreamer, librdkafka, spdlog, nlohmann/json
+- ✅ Final binary produced at `/home/anvexai/app/media_server`
+
+## How to Run
+
+```bash
+# Docker (mount envs.json at runtime since it's in .dockerignore)
+docker run -v $(pwd)/envs.json:/home/anvexai/app/envs.json media_server_cpp
+
+# Local build (requires cmake, librdkafka-dev, gstreamer dev packages)
+cmake -B build -DCMAKE_BUILD_TYPE=Release
+cmake --build build -j$(nproc)
+./build/media_server
+```

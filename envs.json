@@ -1,0 +1,28 @@
+{
+  "VISION_SOURCE_ID": "670e794521227f32469125dd43",
+  "VISION_SOURCE_NAME": "main_cam3",
+  "VISION_SOURCE_SETTINGS": {
+    "SOURCE_TYPE": "rtmp",
+    "SOURCE_URL": "rtmp://vision-media-server.anvex.ai/live/vasai-502",
+    "SOURCE_USERNAME": "admin",
+    "SOURCE_PASSWORD": "Admin_12345",
+    "SOURCE_LOCATION_NAME": "",
+    "SOURCE_FPS": "1",
+    "SOURCE_FRAME_WIDTH": "1920",
+    "SOURCE_FRAME_HEIGHT": "1080"
+  },
+  "VISION_SERVICE_NAME": "rtsp-main_cam",
+  "VISION_SERVICE_CATEGORY": "source",
+  "VISION_KAFKA_SERVERS": "172.16.16.27:9094",
+  "VISION_KAFKA_SECURITY_PROTOCOL": "SASL_PLAINTEXT",
+  "VISION_KAFKA_SASL_USERNAME": "admin",
+  "VISION_KAFKA_SASL_PASSWORD": "admin-secret",
+  "VISION_KAFKA_SASL_MECHANISM": "PLAIN",
+  "VISION_KAFKA_AUTO_OFFSET_RESET": "latest",
+  "VISION_KAFKA_CONSUMER_GROUP": "rtsp-main_cam",
+  "VISION_PRODUCER_TOPIC_PARTITION_MAPPING": {
+    "media_server_pipeline": {
+      "0": ""
+    }
+  }
+}

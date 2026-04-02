@@ -1,0 +1,131 @@
+# Port Python Media Server to C++
+
+Rewrite the existing Python media server as an equivalent C++ application. The server captures RTSP/RTMP video streams via GStreamer, encodes frames as JPEG, and publishes them to Kafka with metadata headers. The C++ port will use the same GStreamer C API, librdkafka, and nlohmann/json, mirroring the Python architecture 1:1.
+
+## User Review Required
+
+> [!IMPORTANT]
+> **C++ library choices** — the plan uses:
+> - **nlohmann/json** (header-only JSON library) — fetched via CMake FetchContent
+> - **spdlog + fmt** (logging) — fetched via CMake FetchContent
+> - **librdkafka** (Kafka C/C++ client) — system package (`librdkafka-dev`)
+> - **GStreamer 1.0** (media pipeline) — system packages (same as current Dockerfile)
+>
+> If you'd prefer different libraries (e.g. rapidjson, or vendored librdkafka), let me know.
+
+> [!WARNING]
+> The new C++ project will be created **alongside** the existing Python files in `/home/anvex/workspace/media_server/`. No Python files will be modified or deleted.
+
+## Proposed Changes
+
+All new files go into `/home/anvex/workspace/media_server/`.
+
+---
+
+### Build System
+
+#### [NEW] [CMakeLists.txt](file:///home/anvex/workspace/media_server/CMakeLists.txt)
+- CMake 3.20+ project `media_server`
+- Uses `FetchContent` for nlohmann/json and spdlog
+- Finds system GStreamer via `pkg_check_modules` (`gstreamer-1.0`, `gstreamer-app-1.0`)
+- Finds system librdkafka via `pkg_check_modules` (`rdkafka++`)
+- Single executable target linking all sources
+
+---
+
+### Configuration
+
+#### [NEW] [src/config.h](file:///home/anvex/workspace/media_server/src/config.h)
+- `Config` struct with all fields matching the Python `Config` class
+- `load_config_from_json(path)` function that reads `envs.json`, strips the `VISION_` prefix, parses nested JSON, and populates the struct
+- Exactly mirrors the Python logic of flattening `VISION_*` keys and defaulting `KAFKA_CONSUMER_GROUP` to `SERVICE_NAME`
+
+#### [NEW] [src/config.cpp](file:///home/anvex/workspace/media_server/src/config.cpp)
+- Implementation of `load_config_from_json`
+
+---
+
+### Logger
+
+#### [NEW] [src/logger.h](file:///home/anvex/workspace/media_server/src/logger.h)
+- Thin wrapper around spdlog
+- `init_logger(service_name)` — sets up a console logger with a format matching the Python formatter (`asctime, levelname, service_name, filename, line`)
+- Exposes a global `get_logger()` returning `std::shared_ptr<spdlog::logger>`
+
+#### [NEW] [src/logger.cpp](file:///home/anvex/workspace/media_server/src/logger.cpp)
+- Implementation
+
+---
+
+### Kafka Handler
+
+#### [NEW] [src/kafka_handler.h](file:///home/anvex/workspace/media_server/src/kafka_handler.h)
+- `KafkaConsumerHandler` class: wraps `RdKafka::KafkaConsumer`, config from `Config`, threaded consumer, thread-safe queue
+- `KafkaProducerHandler` class (inherits consumer): wraps `RdKafka::Producer`, `produce_data(topic, value, key, headers, partition)`
+- `KafkaHandler` class (inherits producer): adds `RdKafka::AdminClient` for `create_topic()` / `delete_topic()`
+- Global `kafkaHandler` instance (extern)
+
+#### [NEW] [src/kafka_handler.cpp](file:///home/anvex/workspace/media_server/src/kafka_handler.cpp)
+- Implementation of all three classes
+- Producer serialises headers the same way: `sourceDetails` as JSON string, `internalProcessTimeStamp` as JSON string, `timeStamp` as JSON string
+- `produce_data` value can be either raw bytes (JPEG frame) or a JSON dict
+
+---
+
+### Media Source Handler
+
+#### [NEW] [src/media_source_handler.h](file:///home/anvex/workspace/media_server/src/media_source_handler.h)
+- `MediaSourceHandler` class
+- `source_details` as `nlohmann::json` object
+- `fetch_source_details()` — runs `ffprobe` via `popen()`, parses JSON output, extracts codec
+- `parse_source_link(username, password, link)` — URL-encodes credentials, constructs RTSP/RTMP URL
+- `validate_codec(codec)` — returns "h264" or "h265"
+
+#### [NEW] [src/media_source_handler.cpp](file:///home/anvex/workspace/media_server/src/media_source_handler.cpp)
+- Implementation
+
+---
+
+### Server Handler
+
+#### [NEW] [src/server_handler.h](file:///home/anvex/workspace/media_server/src/server_handler.h)
+- `ServerHandler` class
+- Constructor takes `nlohmann::json source_details`
+- `create_gstreamer_pipeline()` — returns pipeline string for RTSP or RTMP (identical to Python)
+- `on_message(GstBus*, GstMessage*, gpointer)` — static callback for GStreamer bus messages; on ERROR/EOS sends Kafka deactivation message and exits
+- `new_sample(GstElement*, gpointer)` — static callback for `appsink` new-sample signal; rate-limits to configured FPS per 1.25s window, publishes JPEG bytes to Kafka with headers
+- `perform_source_healthcheck()` — called every 60s, quits main loop if no frames in 60s
+- `run_pipeline()` — builds and runs the GStreamer pipeline with a `GMainLoop`, starts a healthcheck timer via `g_timeout_add_seconds`
+
+#### [NEW] [src/server_handler.cpp](file:///home/anvex/workspace/media_server/src/server_handler.cpp)
+- Implementation using GStreamer C API (`gst_parse_launch`, `gst_element_set_state`, etc.)
+- Uses `g_timeout_add_seconds(60, ...)` instead of APScheduler for the healthcheck timer
+
+---
+
+### Entry Point
+
+#### [NEW] [src/main.cpp](file:///home/anvex/workspace/media_server/src/main.cpp)
+- Calls `gst_init`, loads config, creates `MediaSourceHandler`, fetches source details, creates `ServerHandler` with a copy, runs pipeline
+- Mirrors `main.py` exactly
+
+---
+
+### Docker
+
+#### [NEW] [Dockerfile.cpp](file:///home/anvex/workspace/media_server/Dockerfile.cpp)
+- Multi-stage build: build stage installs `build-essential cmake pkg-config librdkafka-dev libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev`, compiles the project
+- Runtime stage installs runtime GStreamer packages + `librdkafka1` + `ffmpeg`, copies the built binary
+- `CMD ["./media_server"]`
+
+## Verification Plan
+
+### Automated Tests
+- **Build test**: Run `cmake -B build && cmake --build build` — must compile without errors
+- **Docker build test**: Run `docker build -f Dockerfile.cpp -t media_server_cpp .` — must build successfully
+
+### Manual Verification
+- Since this server requires a live RTSP/RTMP source and a Kafka cluster to produce meaningful output, functional testing needs your environment. After the build succeeds, you can test by:
+  1. Ensuring `envs.json` points to a reachable RTSP/RTMP stream and Kafka broker
+  2. Running `./build/media_server` (or inside Docker)
+  3. Checking Kafka topic `media_server` for incoming JPEG frames with correct headers

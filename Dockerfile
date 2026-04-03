@@ -82,19 +82,24 @@ RUN mkdir -p /runtime/lib /runtime/gst-plugins && \
     strip --strip-unneeded /runtime/lib/*.so 2>/dev/null || true && \
     strip --strip-unneeded /runtime/gst-plugins/*.so 2>/dev/null || true && \
     strip /runtime/media_server 2>/dev/null || true && \
-    cp out/media_server /runtime/
+    cp out/media_server /runtime/ && \
+    # Copy gst-plugin-scanner so GStreamer can introspect plugins at runtime
+    mkdir -p /runtime/gst-scanner && \
+    cp -L $(find /usr/lib -name gst-plugin-scanner -type f 2>/dev/null | head -1) /runtime/gst-scanner/ 2>/dev/null || true
 
 # ── Stage 2: Distroless runtime ─────────────────────────────────────────
 FROM gcr.io/distroless/cc-debian12
 
-# Copy shared libs, GStreamer plugins, and the binary
+# Copy shared libs, GStreamer plugins, scanner, and the binary
 COPY --from=builder /runtime/lib/ /usr/lib/
 COPY --from=builder /runtime/gst-plugins/ /usr/lib/x86_64-linux-gnu/gstreamer-1.0/
+COPY --from=builder /runtime/gst-scanner/gst-plugin-scanner /usr/lib/x86_64-linux-gnu/gstreamer1.0/gstreamer-1.0/gst-plugin-scanner
 COPY --from=builder /runtime/media_server /app/media_server
 
 WORKDIR /app
 
 ENV GST_PLUGIN_PATH=/usr/lib/x86_64-linux-gnu/gstreamer-1.0
+ENV GST_PLUGIN_SCANNER=/usr/lib/x86_64-linux-gnu/gstreamer1.0/gstreamer-1.0/gst-plugin-scanner
 
 # Mount envs.json at runtime: docker run -v ./envs.json:/app/envs.json ...
 ENTRYPOINT ["/app/media_server"]

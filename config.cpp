@@ -5,6 +5,8 @@
 #include <filesystem>
 #include <iostream>
 
+static constexpr const char* DEFAULT_SERVICE_NAME = "media_server";
+
 // Helper: try to parse a JSON value from a string, return the string as-is if it fails.
 static nlohmann::json try_parse_json(const std::string& val) {
     try {
@@ -65,10 +67,16 @@ Config load_config(const std::string& json_file_path) {
         envs[stripped] = try_parse_json(val);
     }
 
+    // Default SERVICE_NAME if not provided
+    if (!envs.contains("SERVICE_NAME") ||
+        (envs["SERVICE_NAME"].is_string() && envs["SERVICE_NAME"].get<std::string>().empty())) {
+        envs["SERVICE_NAME"] = DEFAULT_SERVICE_NAME;
+    }
+
     // Default KAFKA_CONSUMER_GROUP to SERVICE_NAME
     if (!envs.contains("KAFKA_CONSUMER_GROUP") ||
         (envs["KAFKA_CONSUMER_GROUP"].is_string() && envs["KAFKA_CONSUMER_GROUP"].get<std::string>().empty())) {
-        envs["KAFKA_CONSUMER_GROUP"] = envs.value("SERVICE_NAME", "");
+        envs["KAFKA_CONSUMER_GROUP"] = envs.value("SERVICE_NAME", DEFAULT_SERVICE_NAME);
     }
 
     // Build Config struct
@@ -76,7 +84,7 @@ Config load_config(const std::string& json_file_path) {
     cfg.SOURCE_ID                        = envs.value("SOURCE_ID", "");
     cfg.SOURCE_NAME                      = envs.value("SOURCE_NAME", "");
     cfg.SOURCE_SETTINGS                  = envs.value("SOURCE_SETTINGS", nlohmann::json::object());
-    cfg.SERVICE_NAME                     = envs.value("SERVICE_NAME", "");
+    cfg.SERVICE_NAME                     = envs.value("SERVICE_NAME", DEFAULT_SERVICE_NAME);
     cfg.SERVICE_CATEGORY                 = envs.value("SERVICE_CATEGORY", "");
     cfg.KAFKA_SERVERS                    = envs.value("KAFKA_SERVERS", "");
     cfg.KAFKA_SECURITY_PROTOCOL          = envs.value("KAFKA_SECURITY_PROTOCOL", "");
@@ -97,7 +105,16 @@ void Config::validate() const {
         }
     };
 
-    require(SERVICE_NAME, "SERVICE_NAME");
+    auto warn_if_empty = [](const std::string& field, const std::string& name, const std::string& fallback) {
+        if (field.empty()) {
+            std::cerr << "[config] WARNING: " << name << " is not set, using default: " << fallback << std::endl;
+        }
+    };
+
+    // SERVICE_NAME already defaults to "media_server" in load_config, just warn
+    warn_if_empty(SERVICE_NAME, "SERVICE_NAME", DEFAULT_SERVICE_NAME);
+
+    // These are truly required — can't function without them
     require(KAFKA_SERVERS, "KAFKA_SERVERS");
     require(SOURCE_ID, "SOURCE_ID");
     require(SOURCE_NAME, "SOURCE_NAME");
